@@ -1,0 +1,196 @@
+// ===============================
+// RNU – REGISTRO NACIONAL DE URNAS
+// URNA ELETRÔNICA DIGITAL (ARQUIVO ÚNICO)
+// ===============================
+
+const express = require("express");
+const session = require("express-session");
+const passport = require("passport");
+const GoogleStrategy = require("passport-google-oauth20").Strategy;
+const crypto = require("crypto");
+const bodyParser = require("body-parser");
+
+const app = express();
+const PORT = 3000;
+
+// ===============================
+// CONFIGURAÇÕES FIXAS (TUDO AQUI)
+// ===============================
+const GOOGLE_CLIENT_ID = "COLE_SEU_CLIENT_ID_AQUI";
+const GOOGLE_CLIENT_SECRET = "COLE_SEU_CLIENT_SECRET_AQUI";
+const ADMIN_EMAIL = "admin@gmail.com";
+const CRYPTO_SECRET = "RNU_CHAVE_SUPER_SECRETA_256_BITS";
+
+// ===============================
+// BANCO EM MEMÓRIA
+// ===============================
+let users = {}; // email -> { voted }
+let election = {
+  open: false,
+  candidates: [],
+  votes: {},
+  encryptedVotes: [],
+  totalVotes: 0
+};
+
+// ===============================
+// CRIPTOGRAFIA
+// ===============================
+function encryptVote(text) {
+  const iv = crypto.randomBytes(16);
+  const key = crypto.createHash("sha256").update(CRYPTO_SECRET).digest();
+  const cipher = crypto.createCipheriv("aes-256-cbc", key, iv);
+  let encrypted = cipher.update(text, "utf8", "hex");
+  encrypted += cipher.final("hex");
+  return iv.toString("hex") + ":" + encrypted;
+}
+
+// ===============================
+// MIDDLEWARE
+// ===============================
+app.use(bodyParser.json());
+app.use(session({
+  secret: "RNU_SESSION",
+  resave: false,
+  saveUninitialized: false
+}));
+app.use(passport.initialize());
+app.use(passport.session());
+
+// ===============================
+// GOOGLE LOGIN
+// ===============================
+passport.use(new GoogleStrategy({
+  clientID: GOOGLE_CLIENT_ID,
+  clientSecret: GOOGLE_CLIENT_SECRET,
+  callbackURL: "/auth/google/callback"
+}, (accessToken, refreshToken, profile, done) => {
+  const email = profile.emails[0].value;
+  if (!users[email]) users[email] = { voted: false };
+  done(null, email);
+}));
+
+passport.serializeUser((email, done) => done(null, email));
+passport.deserializeUser((email, done) => done(null, { email }));
+
+// ===============================
+// AUTENTICAÇÃO
+// ===============================
+function isLogged(req, res, next) {
+  if (!req.isAuthenticated()) return res.redirect("/auth/google");
+  next();
+}
+
+function isAdmin(req, res, next) {
+  if (req.user.email !== ADMIN_EMAIL) return res.send("Acesso negado");
+  next();
+}
+
+// ===============================
+// ROTAS LOGIN
+// ===============================
+app.get("/auth/google",
+  passport.authenticate("google", { scope: ["email"] })
+);
+
+app.get("/auth/google/callback",
+  passport.authenticate("google", { failureRedirect: "/" }),
+  (req, res) => res.redirect("/")
+);
+
+// ===============================
+// TELA PRINCIPAL
+// ===============================
+app.get("/", isLogged, (req, res) => {
+  res.send(`
+    <h2>🗳️ RNU – Registro Nacional de Urnas</h2>
+    <p>${req.user.email}</p>
+
+    ${election.open && !users[req.user.email].voted ? `
+      ${election.candidates.map(c =>
+        `<button onclick="vote('${c}')">${c}</button>`
+      ).join("")}
+    ` : ""}
+
+    ${users[req.user.email].voted ? "<p>✅ Voto registrado</p>" : ""}
+
+    <hr>
+    <h3>📊 Parciais</h3>
+    ${election.candidates.map(c => {
+      const v = election.votes[c] || 0;
+      const p = election.totalVotes ? ((v/election.totalVotes)*100).toFixed(1) : 0;
+      return `<p>${c}: ${p}%</p>`;
+    }).join("")}
+
+    <script>
+      function vote(c) {
+        fetch("/vote", {
+          method:"POST",
+          headers:{"Content-Type":"application/json"},
+          body:JSON.stringify({candidate:c})
+        }).then(()=>location.reload());
+      }
+    </script>
+  `);
+});
+
+// ===============================
+// VOTAR
+// ===============================
+app.post("/vote", isLogged, (req, res) => {
+  if (!election.open) return res.send("Votação encerrada");
+  if (users[req.user.email].voted) return res.send("Você já votou");
+
+  const c = req.body.candidate;
+  if (!election.candidates.includes(c)) return res.send("Inválido");
+
+  election.encryptedVotes.push(encryptVote(c));
+  election.votes[c] = (election.votes[c] || 0) + 1;
+  election.totalVotes++;
+  users[req.user.email].voted = true;
+
+  res.send("Voto computado");
+});
+
+// ===============================
+// PAINEL ADMIN
+// ===============================
+app.get("/admin", isLogged, isAdmin, (req, res) => {
+  res.send(`
+    <h2>Painel Admin</h2>
+    <input id="n" placeholder="Candidato">
+    <button onclick="add()">Adicionar</button>
+    <br><br>
+    <button onclick="openV()">Abrir</button>
+    <button onclick="closeV()">Encerrar</button>
+
+    <script>
+      function add() {
+        fetch("/admin/candidate",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({name:n.value})}).then(()=>location.reload());
+      }
+      function openV(){fetch("/admin/open",{method:"POST"}).then(()=>location.reload())}
+      function closeV(){fetch("/admin/close",{method:"POST"}).then(()=>location.reload())}
+    </script>
+  `);
+});
+
+app.post("/admin/candidate", isLogged, isAdmin, (req,res)=>{
+  if (election.open) return res.send("Já aberta");
+  election.candidates.push(req.body.name);
+  res.send("OK");
+});
+
+app.post("/admin/open", isLogged, isAdmin, (req,res)=>{
+  election.open = true;
+  res.send("Aberta");
+});
+
+app.post("/admin/close", isLogged, isAdmin, (req,res)=>{
+  election.open = false;
+  res.send("Encerrada");
+});
+
+// ===============================
+app.listen(PORT, ()=> {
+  console.log("RNU rodando em http://localhost:3000");
+});
